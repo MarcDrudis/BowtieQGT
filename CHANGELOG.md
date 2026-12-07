@@ -36,6 +36,12 @@ It is **not backwards compatible**; see the migration guide below.
 
 ### New features
 
+- `bowtie.last_term_expectations` holds `⟨h_j⟩` of every non-identity Hamiltonian term
+  from the last `evaluate` call (real, ordered like `coeffs`), e.g. for Pauli rounding.
+- Hamiltonian terms whose Paulis have disjoint light cones are simulated as a product of
+  smaller bowties (`term_bowties`), e.g. `Z_i Z_j` with `i` and `j` far apart. A term with
+  factors on `a` and `b` qubits costs `2^a + 2^b` amplitudes instead of `2^(a+b)`.
+  `bowtie.factors` lists the factors of every tangent; `bowties` holds one circuit per factor.
 - Identity terms in the Hamiltonian are supported; they shift the energy only. A
   Hamiltonian that is a multiple of the identity raises a "Trivial Hamiltonian" warning.
 - `evaluate` accepts a sequence of values or any mapping `assign_parameters` accepts, and

@@ -5,6 +5,7 @@
 
 import unittest
 import warnings
+from unittest import mock
 
 import numpy as np
 from qiskit import QuantumCircuit
@@ -14,7 +15,8 @@ from qiskit.quantum_info import Operator, SparsePauliOp, Statevector
 from qiskit_aer import AerSimulator
 from qiskit_aer.noise import NoiseModel, depolarizing_error
 
-from bowtie_qgt.bowtie_circuits import observable_bowtie
+from bowtie_qgt import bowtieqgt
+from bowtie_qgt.bowtie_circuits import observable_bowtie, remove_idle_qubits
 from bowtie_qgt.bowtieqgt import BowtieQGT
 
 OBS = SparsePauliOp.from_list([("ZI", 1.0), ("IX", 0.5)])
@@ -200,6 +202,64 @@ class TestEdgeCases(unittest.TestCase):
         bowtie = BowtieQGT(self.qc, OBS3)
         bowtie.evaluate(self.values)
         self.assertEqual(set(bowtie.last_timings), {"simulation", "assembly"})
+
+
+class TestDisjointLightCones(unittest.TestCase):
+    """Terms whose Paulis have disjoint light cones are simulated as product states."""
+
+    def setUp(self):
+        n = 6
+        params = iter(ParameterVector("p", 5 * n))
+        self.qc = QuantumCircuit(n)
+        for q in range(n):
+            self.qc.ry(next(params), q)
+            self.qc.rz(next(params), q)
+        for q in range(0, n, 2):
+            self.qc.rzz(next(params), q, q + 1)
+        for q in range(n):
+            self.qc.ry(next(params), q)
+        self.values = np.random.default_rng(1).uniform(-np.pi, np.pi, self.qc.num_parameters)
+        self.hamiltonian = SparsePauliOp.from_sparse_list(
+            [
+                ("ZZ", [0, 5], 1.0),  # cones {0,1} and {4,5}: two factors
+                ("XZ", [1, 2], -0.7),  # {0,1} and {2,3}: two factors
+                ("XYZ", [0, 2, 4], 0.3),  # three factors
+                ("ZZ", [0, 1], 0.5),  # one shared cone: not split
+                ("XY", [0, 1], 0.4),  # mixed Paulis on a shared cone
+                ("Y", [3], 0.2),
+            ],
+            num_qubits=6,
+        )
+
+    def test_matches_unsplit_bowties(self):
+        bowtie = BowtieQGT(self.qc, self.hamiltonian)
+        n = self.qc.num_parameters
+        self.assertEqual([len(f) for f in bowtie.factors[n:]], [2, 2, 3, 1, 1, 1])
+        generalized_qgt, energy = bowtie.evaluate(self.values)
+
+        def unsplit(qc, term, indices):
+            return [remove_idle_qubits(observable_bowtie(qc, term, indices))]
+
+        with mock.patch.object(bowtieqgt, "term_bowties", unsplit):
+            reference = BowtieQGT(self.qc, self.hamiltonian)
+        self.assertTrue(all(len(f) == 1 for f in reference.factors))
+        expected_qgt, expected_energy = reference.evaluate(self.values)
+        np.testing.assert_allclose(generalized_qgt, expected_qgt, atol=1e-10)
+        self.assertAlmostEqual(energy, expected_energy)
+
+    def test_term_expectations(self):
+        bowtie = BowtieQGT(self.qc, self.hamiltonian)
+        _, energy = bowtie.evaluate(self.values)
+        state = Statevector(self.qc.assign_parameters(self.values))
+        expected = [
+            state.expectation_value(SparsePauliOp.from_sparse_list([(t, i, 1)], 6)).real
+            for t, i, _ in self.hamiltonian.to_sparse_list()
+        ]
+        np.testing.assert_allclose(bowtie.last_term_expectations, expected, atol=1e-10)
+        self.assertEqual(bowtie.last_term_expectations.dtype, float)
+        self.assertAlmostEqual(
+            energy, bowtie.energy_offset + bowtie.last_term_expectations @ bowtie.coeffs.real
+        )
 
 
 if __name__ == "__main__":
