@@ -261,6 +261,38 @@ class TestDisjointLightCones(unittest.TestCase):
             energy, bowtie.energy_offset + bowtie.last_term_expectations @ bowtie.coeffs.real
         )
 
+    def test_parameter_bowtie_spanning_two_factors(self):
+        """A late gate between two factors' qubits: its tangent overlaps both factors at once."""
+        qc = self.qc.copy()
+        late = Parameter("late")
+        qc.rzz(late, 1, 2)  # commutes with Z_0 and Z_3, so their cones stay {0, 1} and {2, 3}
+        values = dict(zip(self.qc.parameters, self.values)) | {late: 0.9}
+        hamiltonian = SparsePauliOp.from_sparse_list(
+            [("ZZ", [0, 3], 1.0), ("XY", [0, 5], 0.5), ("Z", [1], 0.3)], num_qubits=6
+        )
+        bowtie = BowtieQGT(qc, hamiltonian)
+        n = qc.num_parameters
+        self.assertEqual([len(f) for f in bowtie.factors[n:]], [2, 2, 1])
+        # some pair contracts one single-factor tangent with both factors of a split term
+        self.assertTrue(
+            any(
+                {len(xs), len(ys)} == {1, 2} and all(labels for _, _, labels in xs + ys)
+                for xs, ys in bowtie.slices
+            )
+        )
+        generalized_qgt, energy = bowtie.evaluate(values)
+
+        def unsplit(qc, term, indices):
+            return [remove_idle_qubits(observable_bowtie(qc, term, indices))]
+
+        with mock.patch.object(bowtieqgt, "term_bowties", unsplit):
+            expected_qgt, _ = BowtieQGT(qc, hamiltonian).evaluate(values)
+        np.testing.assert_allclose(generalized_qgt, expected_qgt, atol=1e-10)
+        state = Statevector(qc.assign_parameters(values))
+        self.assertAlmostEqual(energy, state.expectation_value(hamiltonian).real)
+        variance = state.expectation_value((hamiltonian @ hamiltonian).simplify()).real - energy**2
+        self.assertAlmostEqual(bowtie.extract_variance(generalized_qgt), variance)
+
 
 if __name__ == "__main__":
     unittest.main()
