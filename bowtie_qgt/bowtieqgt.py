@@ -174,60 +174,77 @@ def factored_overlap(xs, ys):
     return scale * np.einsum(*operands, [], optimize=True)
 
 
+def causal_cones(qc: QuantumCircuit) -> list[int]:
+    """Backward causal light cone of every qubit, as a bitmask over qubits.
+
+    Bit ``p`` of ``cones[q]`` is set when some gate path connects qubit ``p`` to the end of
+    qubit ``q``. Commutation is ignored, so these contain the light cones of
+    :func:`observable_bowtie`.
+    """
+    cones = [1 << q for q in range(qc.num_qubits)]
+    for instruction in reversed(qc.data):
+        mask = 0
+        for bit in instruction.qubits:
+            mask |= 1 << qc.find_bit(bit).index
+        if mask & (mask - 1):  # single-qubit gates do not spread a cone
+            cones = [c | mask if c & mask else c for c in cones]
+    return cones
+
+
 def term_bowties(
-    qc: QuantumCircuit, term: str, indices: list[int]
+    qc: QuantumCircuit, term: str, indices: list[int], cones: list[int] | None = None
 ) -> list[tuple[QuantumCircuit, tuple[int, ...]]]:
     r"""Bowties of a Pauli term, split into factors whose light cones are disjoint.
 
-    If :math:`h = h_A h_B` and the bowties of :math:`h_A` and :math:`h_B` act on disjoint
-    qubits, then :math:`U^\dagger h U|0\rangle = U^\dagger h_A U|0\rangle \otimes
-    U^\dagger h_B U|0\rangle`, so the term needs two small simulations instead of one
-    wide one. Starting from one group per qubit, groups whose bowties share a qubit are
-    merged until all groups are disjoint.
+    If :math:`h = h_A h_B` and :math:`U^\dagger h_A U` and :math:`U^\dagger h_B U` act on
+    disjoint qubits, then :math:`U^\dagger h U|0\rangle = U^\dagger h_A U|0\rangle \otimes
+    U^\dagger h_B U|0\rangle`, so the term needs two small simulations instead of one wide
+    one. The Paulis are grouped by their causal light cones (:func:`causal_cones`): groups
+    whose cones share a qubit are merged. Each group's bowtie is then built once, so a term
+    that does not factorize costs a single light-cone computation.
 
     Args:
         qc: The parameterized circuit.
         term: Pauli string without identities, ``term[k]`` acting on ``indices[k]``
             (the ``SparsePauliOp.to_sparse_list`` convention).
         indices: Qubits the Paulis act on.
+        cones: ``causal_cones(qc)``, to reuse across terms. Computed when omitted.
 
     Returns:
         ``(bowtie, active_qubits)`` per factor, as :func:`remove_idle_qubits` returns
         them. A single entry when the term does not factorize.
     """
-    built = {}
-
-    def bowtie(group):
-        if group not in built:
-            paulis = "".join(term[k] for k in group)
-            built[group] = remove_idle_qubits(
-                observable_bowtie(qc, paulis, [indices[k] for k in group])
-            )
-        return built[group]
-
-    # ponytail: rebuilds a light cone per merge, O(k^2) cones for a k-local term that does
-    # not factorize; fine for the few-local terms of typical Hamiltonians.
-    groups = [(k,) for k in range(len(term))]
-    while True:
+    # ponytail: causal cones only; a term whose cones are disjoint only thanks to
+    # commutation is not split. Splitting on commutation-aware cones needs one light cone
+    # per Pauli plus a rebuild per merge (+20-50% construction for unsplit terms).
+    if cones is None:
+        cones = causal_cones(qc)
+    groups = [([k], cones[indices[k]]) for k in range(len(term))]
+    merged = True
+    while merged:
+        merged = False
         for a, b in combinations(range(len(groups)), 2):
-            if set(bowtie(groups[a])[1]).intersection(bowtie(groups[b])[1]):
-                merged = tuple(sorted(groups[a] + groups[b]))
-                groups = [g for k, g in enumerate(groups) if k not in (a, b)] + [merged]
+            if groups[a][1] & groups[b][1]:
+                groups[a] = (groups[a][0] + groups[b][0], groups[a][1] | groups[b][1])
+                del groups[b]
+                merged = True
                 break
-        else:
-            return [bowtie(g) for g in groups]
+    return [
+        remove_idle_qubits(
+            observable_bowtie(qc, "".join(term[k] for k in ks), [indices[k] for k in ks])
+        )
+        for ks, _ in groups
+    ]
 
 
 def _pair_slices(xs, ys):
     """Project the factors of two tangents onto each other's support.
 
     Returns ``(index, slice, labels)`` for every factor of both tangents. ``labels`` name
-    the remaining axes by position among the common qubits, for :func:`factored_overlap`;
-    they are ``None`` when both tangents have a single factor (plain ``vdot`` path).
+    the remaining axes by position among the common qubits, for :func:`factored_overlap`.
     """
     x_qubits = set().union(*(active for _, active in xs))
     y_qubits = set().union(*(active for _, active in ys))
-    single = len(xs) == len(ys) == 1
     label = {q: n for n, q in enumerate(sorted(x_qubits & y_qubits))}
 
     def project(factors, other):
@@ -235,7 +252,7 @@ def _pair_slices(xs, ys):
             (
                 index,
                 get_slice(active, other),
-                None if single else [label[q] for q in reversed(active) if q in other],
+                [label[q] for q in reversed(active) if q in other],
             )
             for index, active in factors
         ]
@@ -295,8 +312,11 @@ class BowtieQGT:
         active_qubits: Qubits each tangent acts on (the union over its factors).
         non_zero_indices: ``(i, j)`` pairs, ``i >= j``, whose tangents share qubits.
             Every other entry of the generalized QGT is exactly zero.
-        slices: For each pair in ``non_zero_indices``, the factors of both tangents as
-            ``(index into bowties, slice, labels)``, projected onto the other's support.
+        slices: For each pair in ``non_zero_indices``, the tensor slices
+            ``(slice_i, slice_j)`` projecting each tangent onto the other's support, or
+            ``None`` when one of the two is a split term (see ``split_slices``).
+        split_slices: For those pairs, keyed by position in ``non_zero_indices``, the
+            factors of both tangents as ``(index into bowties, slice, labels)``.
         last_timings: Seconds spent in the last :meth:`evaluate` call, with keys
             ``"simulation"`` and ``"assembly"``.
         last_term_expectations: Real array of :math:`\langle\psi|h_j|\psi\rangle` for
@@ -376,8 +396,9 @@ class BowtieQGT:
             remove_idle_qubits(parameter_bowtie(copy(dag), p))
             for p in tqdm(qc.parameters, "Parameter bowties", disable=not show_progress)
         ]
+        cones = causal_cones(qc)
         hamiltonian_bowties = [
-            term_bowties(qc, term, indices)
+            term_bowties(qc, term, indices, cones)
             for term, indices, _ in tqdm(terms, "Hamiltonian bowties", disable=not show_progress)
         ]
         if show_progress:
@@ -409,9 +430,16 @@ class BowtieQGT:
             for i, j in product(range(len(self.active_qubits)), repeat=2)
             if i >= j and set(self.active_qubits[i]).intersection(self.active_qubits[j])
         ]
-        self.slices = [
-            _pair_slices(self.factors[i], self.factors[j]) for i, j in self.non_zero_indices
-        ]
+        # Pairs of single-factor tangents keep a plain (slice_i, slice_j); pairs with a split
+        # term get the factors of both sides instead (slices entry None).
+        self.slices, self.split_slices = [], {}
+        for k, (i, j) in enumerate(self.non_zero_indices):
+            if len(self.factors[i]) == len(self.factors[j]) == 1:
+                a_i, a_j = self.active_qubits[i], self.active_qubits[j]
+                self.slices.append((get_slice(a_i, a_j), get_slice(a_j, a_i)))
+            else:
+                self.slices.append(None)
+                self.split_slices[k] = _pair_slices(self.factors[i], self.factors[j])
         # Parameter tangents are -i/2 times their bowtie state (Qiskit rotations are
         # exp(-i θ P / 2)); Hamiltonian tangents are -i times theirs. The phases cancel
         # in every overlap, leaving a real rescaling.
@@ -469,15 +497,17 @@ class BowtieQGT:
             "Generalized QGT",
             disable=self.verbosity < 2,
         )
-        for (i, j), (xs, ys) in pairs:
-            if len(xs) == len(ys) == 1:
-                (x, slice_x, _), (y, slice_y, _) = xs[0], ys[0]
-                value = connected_overlap(tensors[x], slice_x, tensors[y], slice_y)
+        first = [fs[0][0] for fs in self.factors]  # bowtie of a single-factor tangent
+        for k, ((i, j), pair) in enumerate(pairs):
+            if pair is not None:
+                slice_i, slice_j = pair
+                value = connected_overlap(tensors[first[i]], slice_i, tensors[first[j]], slice_j)
             else:
+                xs, ys = self.split_slices[k]
                 value = (
                     factored_overlap(
-                        [(tensors[k][*sl], labels) for k, sl, labels in xs],
-                        [(tensors[k][*sl], labels) for k, sl, labels in ys],
+                        [(tensors[f][*sl], labels) for f, sl, labels in xs],
+                        [(tensors[f][*sl], labels) for f, sl, labels in ys],
                     )
                     - np.conj(zeros[i]) * zeros[j]
                 )

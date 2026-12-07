@@ -237,7 +237,7 @@ class TestDisjointLightCones(unittest.TestCase):
         self.assertEqual([len(f) for f in bowtie.factors[n:]], [2, 2, 3, 1, 1, 1])
         generalized_qgt, energy = bowtie.evaluate(self.values)
 
-        def unsplit(qc, term, indices):
+        def unsplit(qc, term, indices, cones=None):
             return [remove_idle_qubits(observable_bowtie(qc, term, indices))]
 
         with mock.patch.object(bowtieqgt, "term_bowties", unsplit):
@@ -277,12 +277,12 @@ class TestDisjointLightCones(unittest.TestCase):
         self.assertTrue(
             any(
                 {len(xs), len(ys)} == {1, 2} and all(labels for _, _, labels in xs + ys)
-                for xs, ys in bowtie.slices
+                for xs, ys in bowtie.split_slices.values()
             )
         )
         generalized_qgt, energy = bowtie.evaluate(values)
 
-        def unsplit(qc, term, indices):
+        def unsplit(qc, term, indices, cones=None):
             return [remove_idle_qubits(observable_bowtie(qc, term, indices))]
 
         with mock.patch.object(bowtieqgt, "term_bowties", unsplit):
