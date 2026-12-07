@@ -158,12 +158,20 @@ def factored_overlap(xs, ys):
     Returns:
         The overlap as a complex number.
     """
+    # Factors outside the common support are projected to a single amplitude.
+    scale = np.prod([np.conj(t) for t, labels in xs if not labels]) * np.prod(
+        [t for t, labels in ys if not labels]
+    )
+    xs = [(t, labels) for t, labels in xs if labels]
+    ys = [(t, labels) for t, labels in ys if labels]
+    if len(xs) == len(ys) == 1 and xs[0][1] == ys[0][1]:
+        return scale * np.vdot(xs[0][0], ys[0][0])
     # Conjugating copies its operand, so conjugate the side with fewer amplitudes.
-    if sum(np.size(t) for t, _ in xs) > sum(np.size(t) for t, _ in ys):
-        return np.conj(factored_overlap(ys, xs))
+    if sum(t.size for t, _ in xs) > sum(t.size for t, _ in ys):
+        return scale * np.conj(factored_overlap(ys, xs))
     operands = [a for t, labels in xs for a in (np.conj(t), labels)]
     operands += [a for t, labels in ys for a in (t, labels)]
-    return np.einsum(*operands, [], optimize=True)
+    return scale * np.einsum(*operands, [], optimize=True)
 
 
 def term_bowties(
