@@ -137,7 +137,9 @@ class Operands:
     """The states of one :meth:`BowtieQGT.evaluate` call, laid out for gathering.
 
     MPS bowties with the same padded bond share one stack of sites and one stack of boundaries,
-    statevectors of the same width one stack of tensors; ``gather`` picks rows of these stacks.
+    statevectors of the same width one stack of tensors; :func:`contract` picks rows of these
+    stacks. The MPS stacks live on the device; the statevectors, which can be far larger, stay
+    in host memory and only the rows of one batch are copied over.
     """
 
     def __init__(self, statevectors: dict, mps: dict, n_bowties: int, xp=np):
@@ -162,13 +164,13 @@ class Operands:
             self.stacks["left"][bond] = xp.asarray(np.concatenate([left for left, _ in ends]))
             self.stacks["right"][bond] = xp.asarray(np.concatenate([right for _, right in ends]))
         self.sv_row = np.zeros(n_bowties, dtype=np.int64)
-        self.statevectors = {}  # width -> (count, 2, ..., 2)
+        self.statevectors = {}  # width -> (count, 2, ..., 2), NumPy
         by_width = defaultdict(list)
         for b, tensor in statevectors.items():
             by_width[tensor.ndim].append(b)
         for width, members in by_width.items():
             self.sv_row[members] = np.arange(len(members))
-            self.statevectors[width] = xp.asarray(np.stack([statevectors[b] for b in members]))
+            self.statevectors[width] = np.stack([statevectors[b] for b in members])
 
     def rows(self, slot, bowtie, index):
         """Rows of :meth:`source` that hold the tensors of ``(bowtie, index)``, as NumPy."""
@@ -242,22 +244,25 @@ def contract(groups, operands, zeros, cache, max_bytes=256 << 20):
             batch = max(size) + 1  # a label no slot uses
             batched_inputs = [(batch, *labels) for labels in g.inputs]
             sources = [operands.source(slot, bond.get(t)) for t, slot in enumerate(g.slots)]
-            # The rows of every slot and pair of this batch, copied to the device at once.
-            table = np.stack(
+            # The rows of every slot and pair, copied to the device at once for the MPS stacks.
+            host_table = np.stack(
                 [
                     operands.rows(slot, g.bowtie[rows, t], g.index[rows, t])
                     for t, slot in enumerate(g.slots)
                 ],
                 axis=1,
             )
-            table = xp.asarray(table)
+            table = xp.asarray(host_table)
             pair_bytes = 16 * sum(int(np.prod(shape)) for shape in shapes)
             step = max(1, max_bytes // pair_bytes)
             for start in range(0, len(rows), step):
                 chunk = rows[start : start + step]
                 arrays = []
                 for t, source in enumerate(sources):
-                    a = source[table[start : start + step, t]]
+                    on_host = isinstance(source, np.ndarray)  # statevectors, see Operands
+                    a = xp.asarray(
+                        source[(host_table if on_host else table)[start : start + step, t]]
+                    )
                     arrays.append(a.conj() if g.bra[t] else a)
                 compiled = (*key, len(chunk))
                 if compiled not in cache:  # parsing the contraction costs as much as running it
