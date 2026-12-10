@@ -18,6 +18,7 @@ from qiskit_aer.noise import NoiseModel, depolarizing_error
 from bowtie_qgt import bowtieqgt
 from bowtie_qgt.bowtie_circuits import observable_bowtie, remove_idle_qubits
 from bowtie_qgt.bowtieqgt import BowtieQGT
+from bowtie_qgt.mps import fuse_gates
 
 OBS = SparsePauliOp.from_list([("ZI", 1.0), ("IX", 0.5)])
 OBS3 = SparsePauliOp.from_list([("ZZI", 1.0), ("IXX", 0.5)])
@@ -326,7 +327,7 @@ class TestMPSBowties(unittest.TestCase):
         for threshold in (0, 1, 2, 3):
             with self.subTest(threshold=threshold):
                 bowtie = BowtieQGT(self.qc, self.hamiltonian, mps_threshold=threshold, mps_cutoff=0)
-                self.assertTrue(any(bowtie.is_mps) and bowtie._networks)
+                self.assertTrue(any(bowtie.is_mps) and bowtie._groups)
                 generalized_qgt, energy = bowtie.evaluate(self.values)
                 np.testing.assert_allclose(generalized_qgt, expected_qgt, atol=1e-10)
                 self.assertAlmostEqual(energy, expected_energy)
@@ -372,7 +373,7 @@ class TestMPSBowties(unittest.TestCase):
                     gates.append(
                         (tuple(int(q) for q in rng.choice(4, 2, replace=False)), unitary(4))
                     )
-            fused = bowtieqgt.fuse_gates(gates)
+            fused = fuse_gates(gates)
             self.assertLess(len(fused), len(gates))
             np.testing.assert_allclose(dense(fused, 4), dense(gates, 4), atol=1e-12)
 

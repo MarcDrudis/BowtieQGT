@@ -23,11 +23,11 @@ Example:
 
 import multiprocessing
 import warnings
-from collections import Counter, defaultdict
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from copy import copy
-from itertools import combinations, count, product, repeat
+from itertools import combinations, product, repeat
 from time import perf_counter
 
 import numpy as np
@@ -39,12 +39,15 @@ from qiskit.quantum_info import SparsePauliOp
 from qiskit_aer import AerSimulator
 from tqdm import tqdm
 
+from bowtie_qgt import networks
 from bowtie_qgt.bowtie_circuits import (
     observable_bowtie,
     parameter_bowtie,
     remove_idle_qubits,
     validate_circuit,
 )
+from bowtie_qgt.mps import chain_order, mps_simulate
+from bowtie_qgt.mps import zeroth as mps_zeroth
 
 
 def zeroth(tensor: np.ndarray):
@@ -262,124 +265,6 @@ def _pair_slices(xs, ys):
     return project(xs, y_qubits), project(ys, x_qubits)
 
 
-_SWAP = np.eye(4)[[0, 2, 1, 3]]
-
-
-def _embed(block_qubits, qubits, matrix):
-    """``matrix`` acting on ``qubits``, as an operator on the block's (one or two) qubits."""
-    if len(block_qubits) == 1:
-        return matrix
-    if len(qubits) == 2:
-        return matrix if tuple(qubits) == tuple(block_qubits) else _SWAP @ matrix @ _SWAP
-    return (
-        np.kron(matrix, np.eye(2)) if qubits[0] == block_qubits[0] else np.kron(np.eye(2), matrix)
-    )
-
-
-def fuse_gates(gates):
-    """Merge a gate sequence into blocks of at most two qubits, one matrix per block.
-
-    ``gates`` are ``(qubits, matrix)`` with the first qubit the most significant index (quimb's
-    convention), in circuit order. A 1-qubit gate is folded into the latest block on its qubit,
-    which is valid because no later block touches that qubit. A 2-qubit gate absorbs pending
-    1-qubit blocks of its qubits, or joins the latest block if that block acts on the same pair.
-    Each 2-qubit block costs one SVD in the MPS, so fewer blocks means a faster simulation.
-    """
-    blocks = []  # [qubits, matrix]; None marks a block absorbed into a later one
-    last = {}  # qubit -> index of the latest block touching it
-    for qubits, matrix in gates:
-        if len(qubits) == 1:
-            (q,) = qubits
-            if q in last:
-                block = blocks[last[q]]
-                block[1] = _embed(block[0], qubits, matrix) @ block[1]
-            else:
-                last[q] = len(blocks)
-                blocks.append([qubits, matrix])
-            continue
-        a, b = qubits
-        ia, ib = last.get(a), last.get(b)
-        if ia is not None and ia == ib:  # the latest block acts on exactly this pair
-            block = blocks[ia]
-            block[1] = _embed(block[0], qubits, matrix) @ block[1]
-            continue
-        before = np.eye(4, dtype=complex)
-        for q, i in ((a, ia), (b, ib)):
-            if i is not None and len(blocks[i][0]) == 1:  # pending 1-qubit block: absorb it
-                before = _embed(qubits, (q,), blocks[i][1]) @ before
-                blocks[i] = None
-        last[a] = last[b] = len(blocks)
-        blocks.append([qubits, matrix @ before])
-    return [(qubits, matrix) for qubits, matrix in filter(None, blocks)]
-
-
-def mps_simulate(
-    circuit: QuantumCircuit, max_bond: int, cutoff: float
-) -> tuple[list[np.ndarray], float]:
-    """Simulate ``circuit`` from ``|0...0⟩`` as a matrix product state with quimb.
-
-    Args:
-        circuit: Bound circuit of 1- and 2-qubit gates. Wider gates (e.g. the
-            ``PauliGate`` of a bowtie) are applied through their definition.
-        max_bond: Largest bond dimension kept.
-        cutoff: Singular values below ``cutoff`` times the largest one are dropped.
-
-    Returns:
-        ``(sites, discarded)``: one ``(D_left, 2, D_right)`` array per qubit, site ``k``
-        being qubit ``k``, and quimb's estimate of the discarded weight ``1 - F``.
-    """
-    import quimb.tensor as qtn
-
-    n = circuit.num_qubits
-    gates = []
-
-    def collect(op, qubits):
-        if op.name == "barrier":
-            return
-        if len(qubits) > 2:
-            for inner in op.definition.data:
-                inner_qubits = [qubits[op.definition.find_bit(q).index] for q in inner.qubits]
-                collect(inner.operation, inner_qubits)
-            return
-        # Qiskit matrices are little-endian in their qubits, quimb's big-endian.
-        gates.append((tuple(reversed(qubits)), op.to_matrix()))
-
-    for instruction in circuit.data:
-        collect(instruction.operation, [circuit.find_bit(q).index for q in instruction.qubits])
-    mps = qtn.CircuitMPS(n, max_bond=max_bond, cutoff=cutoff, gate_opts={"cutoff_mode": "rel"})
-    for qubits, matrix in fuse_gates(gates):
-        mps.apply_gate_raw(matrix, qubits)
-    psi = mps.psi
-    sites = []
-    for k in range(n):
-        left = (psi.bond(k - 1, k),) if k > 0 else ()
-        right = (psi.bond(k, k + 1),) if k < n - 1 else ()
-        site = psi[k].transpose(*left, psi.site_ind(k), *right).data
-        sites.append(site.reshape(site.shape[0] if left else 1, 2, site.shape[-1] if right else 1))
-    return sites, max(0.0, 1.0 - float(np.real(mps.fidelity_estimate())))
-
-
-def _pad_sites(sites: list[np.ndarray]) -> np.ndarray:
-    """Stack MPS sites as ``(n_sites, D, 2, D)``, zero-padded to one power-of-two bond.
-
-    Uniform shapes let pairs with the same network structure batch together.
-    """
-    bond = max(max(s.shape[0], s.shape[2]) for s in sites)
-    bond = 1 << (bond - 1).bit_length()
-    padded = np.zeros((len(sites), bond, 2, bond), dtype=complex)
-    for k, s in enumerate(sites):
-        padded[k, : s.shape[0], :, : s.shape[2]] = s
-    return padded
-
-
-def _mps_zeroth(sites: list[np.ndarray]) -> complex:
-    """``⟨0...0|mps⟩``."""
-    v = sites[0][0, 0, :]
-    for s in sites[1:]:
-        v = v @ s[:, 0, :]
-    return v[0]
-
-
 class BowtieQGT:
     r"""Quantum Geometric Tensor, gradients and variance via light-cone bowties.
 
@@ -493,7 +378,9 @@ class BowtieQGT:
             overlap_device: ``"CPU"`` (default) or ``"GPU"`` for where the tensor-network
                 overlaps are contracted. ``"GPU"`` needs CuPy.
             mps_workers: Processes that build the MPS bowties in parallel. Each runs its own
-                BLAS, so set ``OMP_NUM_THREADS=1`` (or similar) when using several.
+                BLAS, so set ``OMP_NUM_THREADS=1`` (or similar) when using several. The
+                workers re-import the main script, which therefore needs an
+                ``if __name__ == "__main__":`` guard.
 
         Raises:
             ValueError: If the circuit is not supported (see
@@ -596,21 +483,21 @@ class BowtieQGT:
             for i, j in product(range(len(self.active_qubits)), repeat=2)
             if i >= j and set(self.active_qubits[i]).intersection(self.active_qubits[j])
         ]
-        # Pairs with an MPS factor are contracted as tensor networks (_networks); pairs of
-        # single-factor tangents keep a plain (slice_i, slice_j); pairs with a split term
-        # get the factors of both sides instead (slices entry None).
+        # Pairs with an MPS factor are contracted as batched tensor networks (_groups, see
+        # bowtie_qgt.networks). Of the others, pairs of single-factor tangents keep a plain
+        # (slice_i, slice_j) and pairs with a split term get the factors of both sides
+        # (split_slices); both have a None slices entry otherwise.
         has_mps = [any(self.is_mps[b] for b, _ in fs) for fs in self.factors]
-        # ponytail: one operand list per pair, kept for the whole run; build them per group
-        # on the fly if memory gets tight (millions of pairs).
-        self._networks, self._structures = {}, {}
+        self._orders = {int(b): chain_order(self.bowties[b]) for b in np.flatnonzero(self.is_mps)}
+        network_pairs, self._sv_pairs = [], []
         self.slices, self.split_slices = [], {}
         for k, (i, j) in enumerate(self.non_zero_indices):
             if has_mps[i] or has_mps[j]:
                 self.slices.append(None)
-                inputs, operands, scalars = self._network(i, j)
-                structure = self._structures.setdefault(inputs, len(self._structures))
-                self._networks[k] = (structure, operands, scalars)
-            elif len(self.factors[i]) == len(self.factors[j]) == 1:
+                network_pairs.append((k, i, j))
+                continue
+            self._sv_pairs.append(k)
+            if len(self.factors[i]) == len(self.factors[j]) == 1:
                 a_i, a_j = self.active_qubits[i], self.active_qubits[j]
                 self.slices.append((get_slice(a_i, a_j), get_slice(a_j, a_i)))
             else:
@@ -620,100 +507,10 @@ class BowtieQGT:
         # exp(-i θ P / 2)); Hamiltonian tangents are -i times theirs. The phases cancel
         # in every overlap, leaving a real rescaling.
         self._scale = np.concatenate([np.full(qc.num_parameters, 0.5), np.ones(len(terms))])
-        self._paths = {}  # contraction path per (structure, MPS bonds)
-
-    def _network(self, i: int, j: int):
-        """Tensor network of ``⟨tangent_i|tangent_j⟩``, independent of the parameter values.
-
-        Returns ``(inputs, operands, scalars)``. ``inputs`` holds the index labels of every
-        operand: shared qubits are ``0..S-1`` by position, so pairs with the same structure
-        get the same labels. An operand is ``(conj, bowtie, slice)`` for a statevector
-        factor projected onto the other support, or ``(conj, bowtie, site, capped)`` for an
-        MPS site, ``capped`` meaning projected onto ``|0⟩``. ``scalars`` lists the
-        ``(conj, bowtie)`` factors without shared qubits: they only contribute their
-        ``|0...0⟩`` amplitude.
-        """
-        x_qubits, y_qubits = set(self.active_qubits[i]), set(self.active_qubits[j])
-        shared = {q: n for n, q in enumerate(sorted(x_qubits & y_qubits))}
-        bonds = count(len(shared))
-        inputs, operands, scalars = [], [], []
-        for conj, factors, other in (
-            (True, self.factors[i], y_qubits),
-            (False, self.factors[j], x_qubits),
-        ):
-            for b, active in factors:
-                if not other.intersection(active):
-                    scalars.append((conj, b))
-                elif not self.is_mps[b]:
-                    operands.append((conj, b, tuple(get_slice(active, other))))
-                    inputs.append(tuple(shared[q] for q in reversed(active) if q in other))
-                else:
-                    left = next(bonds)
-                    for k, q in enumerate(active):
-                        right = next(bonds)
-                        capped = q not in other
-                        operands.append((conj, b, k, capped))
-                        inputs.append((left, right) if capped else (left, shared[q], right))
-                        left = right
-        n_bra = sum(op[0] for op in operands)  # same labels, different split: other structure
-        return (tuple(inputs), n_bra), operands, scalars
-
-    def _contract_networks(self, svs, mps, zeros_b):
-        """Values of every pair in ``_networks``, batched by structure and bond sizes."""
-        import cotengra as ctg
-
-        if self.overlap_device == "GPU":
-            import cupy as xp
-        else:
-            xp = np
-        svs = {b: xp.asarray(t) for b, t in svs.items()}
-        padded = {b: xp.asarray(_pad_sites(sites)) for b, sites in mps.items()}
-        inputs_of = {s: inputs for (inputs, _), s in self._structures.items()}
-
-        def operand(op):
-            if len(op) == 3:
-                return svs[op[1]][op[2]]
-            site = padded[op[1]][op[2]]
-            return site[:, 0, :] if op[3] else site
-
-        groups = defaultdict(list)
-        for k, (structure, operands, _) in self._networks.items():
-            bonds = tuple(padded[op[1]].shape[1] for op in operands if len(op) == 4 and op[2] == 0)
-            groups[structure, bonds].append(k)
-        values = {}
-        for key, ks in groups.items():
-            inputs = inputs_of[key[0]]
-            first = [operand(op) for op in self._networks[ks[0]][1]]
-            size = {i: d for a, inp in zip(first, inputs) for i, d in zip(inp, a.shape)}
-            if key not in self._paths:
-                # ponytail: cotengra's "auto" preset; a hyper-optimizer finds better paths
-                # for big networks, at ~0.1-1 s per structure.
-                tree = ctg.array_contract_tree(inputs, (), size, optimize="auto")
-                self._paths[key] = tree.get_path()
-            batch = max(size, default=-1) + 1  # a label no operand uses
-            pair_bytes = 16 * sum(a.size for a in first)
-            step = max(1, (256 << 20) // pair_bytes)  # stacked operands of one chunk <= 256 MiB
-            for c in range(0, len(ks), step):
-                chunk = ks[c : c + step]
-                arrays = []
-                for t, op in enumerate(self._networks[ks[0]][1]):
-                    a = xp.stack([operand(self._networks[k][1][t]) for k in chunk])
-                    arrays.append(a.conj() if op[0] else a)
-                out = ctg.array_contract(
-                    arrays,
-                    [(batch, *inp) for inp in inputs],
-                    (batch,),
-                    size_dict={**size, batch: len(chunk)},
-                    optimize=self._paths[key],
-                )
-                out = out.get() if xp is not np else out
-                for k, v in zip(chunk, out):
-                    scalars = self._networks[k][2]
-                    scale = np.prod(
-                        [np.conj(zeros_b[b]) if bra else zeros_b[b] for bra, b in scalars]
-                    )
-                    values[k] = scale * v
-        return values
+        self._groups = networks.plan(network_pairs, self.factors, self.is_mps, self._orders)
+        self._network_statevectors = networks.statevector_bowties(self._groups)
+        self._pairs = np.array(self.non_zero_indices, dtype=np.int64).reshape(-1, 2)
+        self._cache = {}  # contraction paths and compiled contractions, see networks.contract
 
     def evaluate(
         self, parameter_values: Mapping[Parameter, float] | Sequence[float]
@@ -760,7 +557,12 @@ class BowtieQGT:
         for b, result in zip(sv_index, results):
             tensors[b] = np.reshape(result.data.statevector.data, [2] * widths[b])
         mps_index = [int(b) for b in np.flatnonzero(self.is_mps)]
-        args = ([bound[b] for b in mps_index], repeat(self.max_bond), repeat(self.mps_cutoff))
+        args = (
+            [bound[b] for b in mps_index],
+            repeat(self.max_bond),
+            repeat(self.mps_cutoff),
+            [self._orders[b] for b in mps_index],
+        )
         if self.mps_workers > 1 and len(mps_index) > 1:
             if self._pool is None:  # kept for later calls: workers import quimb once
                 context = multiprocessing.get_context("forkserver")  # no inherited CUDA state
@@ -770,26 +572,26 @@ class BowtieQGT:
             built = list(map(mps_simulate, *args))
         mps = {b: sites for b, (sites, _) in zip(mps_index, built)}
         self.last_discarded_weight = max([0.0] + [d for _, d in built])
-        zeros_b = [_mps_zeroth(mps[b]) if b in mps else zeroth(t) for b, t in enumerate(tensors)]
+        zeros_b = np.array(
+            [mps_zeroth(mps[b]) if b in mps else zeroth(t) for b, t in enumerate(tensors)]
+        )
         # <0|tangent>: the product of the |0...0> amplitudes of its factors.
         zeros = np.array([np.prod([zeros_b[k] for k, _ in fs]) for fs in self.factors])
         simulated = perf_counter()
-        networks = {}
-        if self._networks:
-            svs = {b: t for b, t in enumerate(tensors) if t is not None}
-            networks = self._contract_networks(svs, mps, zeros_b)
 
         generalized_qgt = np.zeros([len(self.factors)] * 2, dtype=complex)
-        pairs = tqdm(
-            list(zip(self.non_zero_indices, self.slices)),
-            "Generalized QGT",
-            disable=self.verbosity < 2,
-        )
+        if self._groups:
+            statevectors = {b: tensors[b] for b in self._network_statevectors}
+            xp = _array_module(self.overlap_device)
+            operands = networks.Operands(statevectors, mps, len(self.bowties), xp)
+            positions, values = networks.contract(self._groups, operands, zeros_b, self._cache)
+            i, j = self._pairs[positions].T
+            generalized_qgt[i, j] = values - np.conj(zeros[i]) * zeros[j]
         first = [fs[0][0] for fs in self.factors]  # bowtie of a single-factor tangent
-        for k, ((i, j), pair) in enumerate(pairs):
-            if k in networks:
-                value = networks[k] - np.conj(zeros[i]) * zeros[j]
-            elif pair is not None:
+        for k in tqdm(self._sv_pairs, "Generalized QGT", disable=self.verbosity < 2):
+            i, j = self.non_zero_indices[k]
+            pair = self.slices[k]
+            if pair is not None:
                 slice_i, slice_j = pair
                 value = connected_overlap(tensors[first[i]], slice_i, tensors[first[j]], slice_j)
             else:
@@ -870,6 +672,15 @@ class BowtieQGT:
         """
         n = self.qc.num_parameters
         return float(np.real(self.coeffs.conj() @ generalized_qgt[n:, n:] @ self.coeffs))
+
+
+def _array_module(device: str):
+    """NumPy, or CuPy for ``device="GPU"``."""
+    if device == "GPU":
+        import cupy
+
+        return cupy
+    return np
 
 
 def _part(matrix: np.ndarray, part: str) -> np.ndarray:
