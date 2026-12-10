@@ -346,6 +346,36 @@ class TestMPSBowties(unittest.TestCase):
         self.assertGreater(np.linalg.eigvalsh(generalized_qgt.real).min(), -1e-10)
         self.assertGreater(np.linalg.eigvalsh(generalized_qgt).min(), -1e-10)
 
+    def test_fused_gates_equal_the_circuit(self):
+        rng = np.random.default_rng(0)
+
+        def unitary(d):
+            q, r = np.linalg.qr(rng.standard_normal((d, d)) + 1j * rng.standard_normal((d, d)))
+            return q * (np.diag(r) / abs(np.diag(r)))
+
+        def dense(gates, n):  # qubit 0 most significant, as in quimb
+            u = np.eye(2**n, dtype=complex).reshape([2] * n + [2**n])
+            for qubits, m in gates:
+                k = len(qubits)
+                op = m.reshape([2] * (2 * k))
+                u = np.moveaxis(
+                    np.tensordot(op, u, axes=(list(range(k, 2 * k)), qubits)), range(k), qubits
+                )
+            return u.reshape(2**n, 2**n)
+
+        for _ in range(20):
+            gates = []
+            for _ in range(30):
+                if rng.random() < 0.5:
+                    gates.append(((int(rng.integers(4)),), unitary(2)))
+                else:
+                    gates.append(
+                        (tuple(int(q) for q in rng.choice(4, 2, replace=False)), unitary(4))
+                    )
+            fused = bowtieqgt.fuse_gates(gates)
+            self.assertLess(len(fused), len(gates))
+            np.testing.assert_allclose(dense(fused, 4), dense(gates, 4), atol=1e-12)
+
     def test_worker_processes(self):
         serial = BowtieQGT(self.qc, self.hamiltonian, mps_threshold=1, mps_cutoff=0)
         pooled = BowtieQGT(self.qc, self.hamiltonian, mps_threshold=1, mps_cutoff=0, mps_workers=2)

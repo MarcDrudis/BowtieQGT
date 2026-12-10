@@ -262,6 +262,57 @@ def _pair_slices(xs, ys):
     return project(xs, y_qubits), project(ys, x_qubits)
 
 
+_SWAP = np.eye(4)[[0, 2, 1, 3]]
+
+
+def _embed(block_qubits, qubits, matrix):
+    """``matrix`` acting on ``qubits``, as an operator on the block's (one or two) qubits."""
+    if len(block_qubits) == 1:
+        return matrix
+    if len(qubits) == 2:
+        return matrix if tuple(qubits) == tuple(block_qubits) else _SWAP @ matrix @ _SWAP
+    return (
+        np.kron(matrix, np.eye(2)) if qubits[0] == block_qubits[0] else np.kron(np.eye(2), matrix)
+    )
+
+
+def fuse_gates(gates):
+    """Merge a gate sequence into blocks of at most two qubits, one matrix per block.
+
+    ``gates`` are ``(qubits, matrix)`` with the first qubit the most significant index (quimb's
+    convention), in circuit order. A 1-qubit gate is folded into the latest block on its qubit,
+    which is valid because no later block touches that qubit. A 2-qubit gate absorbs pending
+    1-qubit blocks of its qubits, or joins the latest block if that block acts on the same pair.
+    Each 2-qubit block costs one SVD in the MPS, so fewer blocks means a faster simulation.
+    """
+    blocks = []  # [qubits, matrix]; None marks a block absorbed into a later one
+    last = {}  # qubit -> index of the latest block touching it
+    for qubits, matrix in gates:
+        if len(qubits) == 1:
+            (q,) = qubits
+            if q in last:
+                block = blocks[last[q]]
+                block[1] = _embed(block[0], qubits, matrix) @ block[1]
+            else:
+                last[q] = len(blocks)
+                blocks.append([qubits, matrix])
+            continue
+        a, b = qubits
+        ia, ib = last.get(a), last.get(b)
+        if ia is not None and ia == ib:  # the latest block acts on exactly this pair
+            block = blocks[ia]
+            block[1] = _embed(block[0], qubits, matrix) @ block[1]
+            continue
+        before = np.eye(4, dtype=complex)
+        for q, i in ((a, ia), (b, ib)):
+            if i is not None and len(blocks[i][0]) == 1:  # pending 1-qubit block: absorb it
+                before = _embed(qubits, (q,), blocks[i][1]) @ before
+                blocks[i] = None
+        last[a] = last[b] = len(blocks)
+        blocks.append([qubits, matrix @ before])
+    return [(qubits, matrix) for qubits, matrix in filter(None, blocks)]
+
+
 def mps_simulate(
     circuit: QuantumCircuit, max_bond: int, cutoff: float
 ) -> tuple[list[np.ndarray], float]:
@@ -280,21 +331,24 @@ def mps_simulate(
     import quimb.tensor as qtn
 
     n = circuit.num_qubits
-    mps = qtn.CircuitMPS(n, max_bond=max_bond, cutoff=cutoff, gate_opts={"cutoff_mode": "rel"})
+    gates = []
 
-    def apply(op, qubits):
+    def collect(op, qubits):
         if op.name == "barrier":
             return
         if len(qubits) > 2:
             for inner in op.definition.data:
                 inner_qubits = [qubits[op.definition.find_bit(q).index] for q in inner.qubits]
-                apply(inner.operation, inner_qubits)
+                collect(inner.operation, inner_qubits)
             return
         # Qiskit matrices are little-endian in their qubits, quimb's big-endian.
-        mps.apply_gate_raw(op.to_matrix(), tuple(reversed(qubits)))
+        gates.append((tuple(reversed(qubits)), op.to_matrix()))
 
     for instruction in circuit.data:
-        apply(instruction.operation, [circuit.find_bit(q).index for q in instruction.qubits])
+        collect(instruction.operation, [circuit.find_bit(q).index for q in instruction.qubits])
+    mps = qtn.CircuitMPS(n, max_bond=max_bond, cutoff=cutoff, gate_opts={"cutoff_mode": "rel"})
+    for qubits, matrix in fuse_gates(gates):
+        mps.apply_gate_raw(matrix, qubits)
     psi = mps.psi
     sites = []
     for k in range(n):
