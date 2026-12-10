@@ -294,6 +294,81 @@ class TestDisjointLightCones(unittest.TestCase):
         self.assertAlmostEqual(bowtie.extract_variance(generalized_qgt), variance)
 
 
+class TestMPSBowties(unittest.TestCase):
+    """Bowties wider than mps_threshold are simulated as MPS and contracted as networks."""
+
+    def setUp(self):
+        self.qc = QuantumCircuit(6)
+        params = iter(ParameterVector("p", 30))
+        for q in range(6):
+            self.qc.ry(next(params), q)
+            self.qc.rz(next(params), q)
+        for q in range(3):  # long-range: cones {0,3}, {1,4}, {2,5} interleave in qubit order
+            self.qc.rzz(next(params), q, q + 3)
+        for q in range(6):
+            self.qc.ry(next(params), q)
+        self.qc.cx(0, 1)
+        self.qc.rx(next(params), 1)
+        self.values = np.random.default_rng(2).uniform(-np.pi, np.pi, self.qc.num_parameters)
+        self.hamiltonian = SparsePauliOp.from_sparse_list(
+            [
+                ("ZZ", [2, 4], 1.0),  # factors {2,5} and {1,4}: interleaved
+                ("XYZ", [0, 1, 2], 0.3),  # {0,1,3,4} and {2,5}
+                ("ZZ", [0, 3], 0.5),  # one cone
+                ("XY", [2, 5], -0.4),
+                ("Y", [4], 0.2),
+            ],
+            num_qubits=6,
+        )
+
+    def test_exact_mps_matches_statevectors(self):
+        expected_qgt, expected_energy = BowtieQGT(self.qc, self.hamiltonian).evaluate(self.values)
+        for threshold in (0, 1, 2, 3):
+            with self.subTest(threshold=threshold):
+                bowtie = BowtieQGT(self.qc, self.hamiltonian, mps_threshold=threshold, mps_cutoff=0)
+                self.assertTrue(any(bowtie.is_mps) and bowtie._networks)
+                generalized_qgt, energy = bowtie.evaluate(self.values)
+                np.testing.assert_allclose(generalized_qgt, expected_qgt, atol=1e-10)
+                self.assertAlmostEqual(energy, expected_energy)
+                self.assertLess(bowtie.last_discarded_weight, 1e-12)
+
+    def test_split_and_interleaved_factors_are_exercised(self):
+        bowtie = BowtieQGT(self.qc, self.hamiltonian, mps_threshold=2, mps_cutoff=0)
+        n = self.qc.num_parameters
+        self.assertEqual([len(f) for f in bowtie.factors[n:]], [2, 2, 1, 1, 1])
+        kinds = {tuple(bowtie.is_mps[b] for b, _ in fs) for fs in bowtie.factors[n:]}
+        self.assertIn((True, False), kinds)  # an MPS factor next to a statevector factor
+
+    def test_truncated_mps_keeps_metric_psd(self):
+        bowtie = BowtieQGT(self.qc, self.hamiltonian, mps_threshold=0, max_bond=1)
+        generalized_qgt, _ = bowtie.evaluate(self.values)
+        self.assertGreater(bowtie.last_discarded_weight, 1e-3)
+        self.assertGreater(np.linalg.eigvalsh(generalized_qgt.real).min(), -1e-10)
+        self.assertGreater(np.linalg.eigvalsh(generalized_qgt).min(), -1e-10)
+
+    def test_worker_processes(self):
+        serial = BowtieQGT(self.qc, self.hamiltonian, mps_threshold=1, mps_cutoff=0)
+        pooled = BowtieQGT(self.qc, self.hamiltonian, mps_threshold=1, mps_cutoff=0, mps_workers=2)
+        expected = serial.evaluate(self.values)[0]
+        for _ in range(2):  # the second call reuses the pool
+            np.testing.assert_allclose(pooled.evaluate(self.values)[0], expected, atol=1e-12)
+
+    def test_gpu_overlaps(self):
+        try:
+            import cupy  # noqa: F401
+        except ImportError:
+            self.skipTest("CuPy is not installed")
+        cpu = BowtieQGT(self.qc, self.hamiltonian, mps_threshold=2, mps_cutoff=0)
+        gpu = BowtieQGT(
+            self.qc, self.hamiltonian, mps_threshold=2, mps_cutoff=0, overlap_device="GPU"
+        )
+        np.testing.assert_allclose(gpu.evaluate(self.values)[0], cpu.evaluate(self.values)[0])
+
+    def test_invalid_overlap_device(self):
+        with self.assertRaises(ValueError):
+            BowtieQGT(self.qc, self.hamiltonian, overlap_device="TPU")
+
+
 if __name__ == "__main__":
     unittest.main()
 

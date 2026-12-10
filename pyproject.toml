@@ -35,7 +35,11 @@ Homepage = "https://github.com/MarcDrudis/BowtieQGT"
 BugTracker = "https://github.com/MarcDrudis/BowtieQGT/issues"
 
 [project.optional-dependencies]
+mps = [
+  "quimb",      # MPS bowties (mps_threshold); brings cotengra for the overlaps
+]
 dev = [
+  "quimb",      # MPS tests
   "pytest",     # For running tests
   "ddt",        # Parameterized unittest cases
   "qiskit_algorithms>=0.4.0", # Reference QGT and gradients in tests

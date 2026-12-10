@@ -42,6 +42,13 @@ It is **not backwards compatible**; see the migration guide below.
   smaller bowties (`term_bowties`), e.g. `Z_i Z_j` with `i` and `j` far apart. A term with
   factors on `a` and `b` qubits costs `2^a + 2^b` amplitudes instead of `2^(a+b)`.
   `bowtie.factors` lists the factors of every tangent; `bowties` holds one circuit per factor.
+- **Experimental:** bowties wider than `mps_threshold` qubits are simulated as matrix product states with quimb
+  (`pip install BowtieQuantumGeometricTensor[mps]`), with `max_bond` and `mps_cutoff` setting the
+  truncation. Each factor of a split term is a statevector or an MPS on its own. Overlaps that
+  involve an MPS are contracted as tensor networks, batched by network structure, on the CPU or,
+  with `overlap_device="GPU"`, on CuPy. `bowtie.last_discarded_weight` reports the largest
+  discarded weight of the last `evaluate` call. The default `mps_threshold=None` keeps every
+  bowtie a statevector.
 - Identity terms in the Hamiltonian are supported; they shift the energy only. A
   Hamiltonian that is a multiple of the identity raises a "Trivial Hamiltonian" warning.
 - `evaluate` accepts a sequence of values or any mapping `assign_parameters` accepts, and
